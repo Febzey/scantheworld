@@ -1,0 +1,184 @@
+import mysql from 'mysql2/promise';
+import dotenv from 'dotenv';
+dotenv.config();
+
+const pool = mysql.createPool({
+  host: process.env.DB_HOST || 'localhost',
+  user: process.env.DB_USER || 'interlake',
+  password: process.env.DB_PASS || 'interlake1',
+  database: process.env.DB_NAME || 'scantheworld',
+  waitForConnections: true,
+  connectionLimit: 10,
+  queueLimit: 0,
+});
+export default pool
+
+const migrationStatements = [
+  `CREATE TABLE IF NOT EXISTS tokens (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        username VARCHAR(255) NOT NULL,
+        token VARCHAR(255) NOT NULL UNIQUE,
+        active TINYINT(1) NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+  `CREATE TABLE IF NOT EXISTS clients (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        token_id INT NOT NULL,
+        last_seen DATETIME,
+        ip_address VARCHAR(45),
+        FOREIGN KEY (token_id) REFERENCES tokens(id) ON DELETE CASCADE
+    )`,
+  `CREATE TABLE IF NOT EXISTS ip_addresses (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    address VARCHAR(45) NOT NULL,
+    hostname VARCHAR(255),
+    open_ports VARCHAR(255),
+    os VARCHAR(255),
+    last_seen DATETIME
+  )`,
+  `CREATE TABLE IF NOT EXISTS ports (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    ip_id INT NOT NULL,
+    port INT NOT NULL,
+    protocol VARCHAR(10) NOT NULL,
+    service VARCHAR(255),
+    status VARCHAR(50) NOT NULL,
+    FOREIGN KEY (ip_id) REFERENCES ip_addresses(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS scan_tasks (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    client_id INT NOT NULL,
+    ip_range VARCHAR(255) NOT NULL,
+    blocklist TEXT,
+    assigned_at DATETIME NOT NULL,
+    completed_at DATETIME,
+    FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS ip_reports (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    client_id INT NOT NULL,
+    ip_id INT NOT NULL,
+    report_time DATETIME NOT NULL,
+    data TEXT,
+    FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE,
+    FOREIGN KEY (ip_id) REFERENCES ip_addresses(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS ip_ranges (
+   id BIGINT AUTO_INCREMENT PRIMARY KEY,
+   cidr VARCHAR(32) NOT NULL,
+   assigned_to INT NULL,
+   assigned_at DATETIME NULL,
+   completed_at DATETIME NULL,
+   INDEX idx_assigned_to (assigned_to),
+   INDEX idx_completed_at (completed_at),
+   CONSTRAINT fk_ipranges_client FOREIGN KEY (assigned_to) REFERENCES clients(id) ON DELETE SET NULL
+ )`,
+
+];
+
+async function runMigrations() {
+  const conn = await pool.getConnection();
+  try {
+
+    for (const stmt of migrationStatements) {
+      await pool.query(stmt).catch(console.error);
+      console.log()
+    }
+
+    console.log('Database migrations executed.');
+  } finally {
+    conn.release();
+  }
+}
+
+export async function createToken(username: string): Promise<string> {
+  const token = [...Array(30)].map(() => Math.random().toString(36)[2]).join('');
+  await pool.query('INSERT INTO tokens (username, token, active) VALUES (?, ?, 0)', [username, token]);
+  return token;
+}
+
+export async function getTokenData(token: string)  {
+  const [rows]: any = await pool.query('SELECT * FROM tokens WHERE token = ?', [token]);
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return rows[0];
+}
+
+// Utility to activate a token
+export async function activateToken(token: string) {
+  await pool.query('UPDATE tokens SET active = 1 WHERE token = ?', [token]);
+}
+
+// Utility to deactivate a token
+export async function deactivateToken(token: string) {
+  await pool.query('UPDATE tokens SET active = 0 WHERE token = ?', [token]);
+}
+
+// Utility to create a client session for a token
+export async function createClientSession(token: string, ipAddress: string | null): Promise<number> {
+  const [rows]: any = await pool.query('SELECT id FROM tokens WHERE token = ?', [token]);
+  if (!Array.isArray(rows) || rows.length === 0) throw new Error('Token not found');
+  const tokenId = rows[0].id;
+  const [result]: any = await pool.query('INSERT INTO clients (token_id, last_seen, ip_address) VALUES (?, NOW(), ?)', [tokenId, ipAddress]);
+  return result.insertId;
+}
+
+runMigrations().catch(err => {
+  // eslint-disable-next-line no-console
+  console.error('Migration error:', err);
+});
+
+// Helper: Get token ID
+export async function getTokenId(token: string): Promise<number | null> {
+  const [rows]: any = await pool.query('SELECT id FROM tokens WHERE token = ?', [token]);
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return rows[0].id;
+}
+
+// Helper: Get or create client
+export async function getOrCreateClient(token: string, name: string, ip: string | null): Promise<number> {
+  const [rows]: any = await pool.query('SELECT id FROM clients WHERE token = ?', [token]);
+  if (Array.isArray(rows) && rows.length > 0) {
+    return rows[0].id;
+  } else {
+    const clientName = name || 'Unnamed';
+    const [result]: any = await pool.query('INSERT INTO clients (name, token, last_seen, ip_address) VALUES (?, ?, NOW(), ?)', [clientName, token, ip]);
+    return result.insertId;
+  }
+}
+
+// Helper: Assign or resume IP range
+export async function assignIpRange(clientId: number): Promise<{ cidr: string | null, error?: string }> {
+  // Resume unfinished range
+  const [ranges]: any = await pool.query('SELECT * FROM ip_ranges WHERE assigned_to = ? AND completed_at IS NULL', [clientId]);
+  if (Array.isArray(ranges) && ranges.length > 0) {
+    return { cidr: ranges[0].cidr };
+  }
+  // Assign new available range
+  const [available]: any = await pool.query('SELECT * FROM ip_ranges WHERE assigned_to IS NULL AND completed_at IS NULL LIMIT 1');
+  if (Array.isArray(available) && available.length > 0) {
+    const { id, cidr } = available[0];
+    await pool.query('UPDATE ip_ranges SET assigned_to = ?, assigned_at = NOW() WHERE id = ?', [clientId, id]);
+    return { cidr };
+  } else {
+    return { cidr: null, error: 'No available ranges' };
+  }
+}
+
+// Helper: Mark scan as done
+export async function markScanDone(clientId: number, ipRange: string) {
+  await pool.query('UPDATE ip_ranges SET completed_at = NOW() WHERE cidr = ? AND assigned_to = ? AND completed_at IS NULL', [ipRange, clientId]);
+}
+
+// Helper: Report IPs
+export async function reportIps(clientId: number, ips: any[]) {
+  for (const ip of ips) {
+    const [ipRows]: any = await pool.query('SELECT id FROM ip_addresses WHERE address = ?', [ip.address]);
+    let ipId = Array.isArray(ipRows) && ipRows.length > 0 ? ipRows[0].id : null;
+    if (!ipId) {
+      const [result]: any = await pool.query('INSERT INTO ip_addresses (address, hostname, os, last_seen) VALUES (?, ?, ?, NOW())', [ip.address, ip.hostname || null, ip.os || null]);
+      ipId = result.insertId;
+    }
+    await pool.query('INSERT INTO ip_reports (client_id, ip_id, report_time, data) VALUES (?, ?, NOW(), ?)', [clientId, ipId, JSON.stringify(ip)]);
+  }
+}
+

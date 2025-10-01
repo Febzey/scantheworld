@@ -1,0 +1,26 @@
+{
+  "name": "scantheworld",
+  "version": "1.0.0",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "npx tsc && node build/index.js",
+    "build": "tsc"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^24.5.2",
+    "@types/ws": "^8.18.1",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.2"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.1.0",
+    "@fastify/websocket": "^11.2.0",
+    "dotenv": "^17.2.2",
+    "fastify": "^5.6.0",
+    "fastify-cors": "^6.1.0",
+    "ip-cidr": "^4.0.2",
+    "mysql2": "^3.15.1"
+  }
+}
