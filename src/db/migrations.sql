@@ -1,8 +1,9 @@
--- Table: clients
 CREATE TABLE IF NOT EXISTS clients (
     id INT AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
     token VARCHAR(255) NOT NULL UNIQUE,
+    -- Mirror runtime schema tweak that also tracks the last-known agent IP.
+    ip_address VARCHAR(45),
     last_seen DATETIME
 );
 

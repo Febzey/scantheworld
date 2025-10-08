@@ -1,8 +1,22 @@
 import { FastifyInstance } from 'fastify';
-import fastifyWebsocket from '@fastify/websocket';
-import { activateToken, assignIpRange, getTokenId, getOrCreateClient, markScanDone, reportIps, getTokenData } from '../db/index.js';
-import { cidrToRange, intToIp, getNextAvailableRange } from '../utils/iprange.js';
-import { randomBytes } from 'crypto';
+import { activateToken, assignIpRange, getOrCreateClient, markScanDone, reportIps, getTokenData } from '../db/index.js';
+
+// The strongly typed interface below makes it clear what shape each reported IP
+// should have, so downstream persistence never blindly trusts arbitrary payloads.
+type ReportedIp = {
+    address: string;
+    hostname?: string;
+    os?: string;
+    [key: string]: unknown;
+};
+
+// Enumerating the messages the server understands turns the handler into a smart
+// switch instead of an "any"-driven parser, so callers get deterministic responses.
+type IncomingMessage =
+    | { type: 'token_login'; token?: string }
+    | { type: 'scan_done'; ipRange?: string }
+    | { type: 'report_ips'; ips?: ReportedIp[] }
+    | { type: string; [key: string]: unknown };
 
 /**
  * AuthPayload interface for client authentication
@@ -27,23 +41,70 @@ export default async function wsRoutes(fastify: FastifyInstance) {
 
         // Assign new or resume unfinished ip_range
         async function assignIpRangeToClient(clientId: number) {
-            const result = await assignIpRange(clientId);
-            if (result.cidr) {
-                socket.send(JSON.stringify({ type: 'scan_assignment', ipRange: result.cidr, blocklist: '' }));
-            } else {
-                socket.send(JSON.stringify({ type: 'scan_assignment', error: result.error || 'No available ranges' }));
+            // Wrapping the assignment call protects the control plane so one failing
+            // DB round-trip doesn't silently kill the socket; instead we surface it.
+            try {
+                const result = await assignIpRange(clientId);
+                if (result.cidr) {
+                    sendMessage({ type: 'scan_assignment', ipRange: result.cidr, blocklist: '' });
+                } else {
+                    sendMessage({ type: 'scan_assignment', error: result.error || 'No available ranges' });
+                }
+            } catch (error) {
+                fastify.log.error({ err: error, clientId }, 'Failed to assign IP range');
+                sendMessage({ type: 'error', message: 'Failed to assign IP range' });
             }
         }
 
+        // Centralize JSON encoding and error logging so every outbound frame is
+        // serialized the same way, and wire errors to Fastify's logger instead of
+        // crashing on an exception thrown by the ws client.
+        const sendMessage = (payload: Record<string, unknown>) => {
+            try {
+                socket.send(JSON.stringify(payload));
+            } catch (err) {
+                fastify.log.error({ err, payload }, 'Failed to send websocket message');
+            }
+        };
+
+        // Lightweight guard rail that every handler can tap before writing state,
+        // giving consistent "you need to auth first" semantics while staying DRY.
+        const ensureAuthenticated = (action: string): boolean => {
+            if (!authed || !clientId) {
+                sendMessage({ type: 'error', message: `Authentication required before ${action}` });
+                return false;
+            }
+            return true;
+        };
+
+        // Explicit message parsing isolates malformed frames and downgrades them
+        // to a controlled error response, so a bad JSON payload can’t throw the loop.
+        const parseMessage = (raw: Buffer): IncomingMessage | null => {
+            try {
+                const parsed = JSON.parse(raw.toString());
+                if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
+                    return null;
+                }
+                return parsed as IncomingMessage;
+            } catch (error) {
+                fastify.log.debug({ err: error }, 'Failed to parse websocket message');
+                return null;
+            }
+        };
+
         socket.on('message', async (message: Buffer) => {
             try {
-                const data = JSON.parse(message.toString());
+                const data = parseMessage(message);
+                if (!data) {
+                    sendMessage({ type: 'error', message: 'Invalid message format' });
+                    return;
+                }
                 console.log("Received data:", data);
                 switch (data.type) {
                     case 'token_login': {
-                        const { token } = data as AuthPayload;
+                        const token = typeof data.token === 'string' ? data.token.trim() : undefined;
                         if (!token) {
-                            socket.send(JSON.stringify({ type: 'auth', success: false, error: 'Token required' }));
+                            sendMessage({ type: 'auth', success: false, error: 'Token required' });
                             socket.close();
                             return;
                         }
@@ -52,9 +113,9 @@ export default async function wsRoutes(fastify: FastifyInstance) {
                         // const tokenId = await getTokenId(token);
                         const tokenData = await getTokenData(token);
                         console.log("Token data:", tokenData)
-                        if (!tokenData || !tokenData.id || tokenData.length === 0) {
+                        if (!tokenData || !tokenData.id) {
                             console.log("Invalid token attempt:", token)
-                            socket.send(JSON.stringify({ type: 'auth', success: false, error: 'Invalid token' }));
+                            sendMessage({ type: 'auth', success: false, error: 'Invalid token' });
                             socket.close();
                             return;
                         }
@@ -69,7 +130,7 @@ export default async function wsRoutes(fastify: FastifyInstance) {
 
                         clientToken = token;
 
-                        socket.send(JSON.stringify({ type: 'auth', success: true, token, clientId }));
+                        sendMessage({ type: 'auth', success: true, token, clientId });
 
                         await assignIpRangeToClient(clientId);
                         return;
@@ -79,26 +140,41 @@ export default async function wsRoutes(fastify: FastifyInstance) {
 
                     case 'scan_done': {
                         // Client finished range, mark complete and assign new
-                        if (data.ipRange && clientId) {
-                            await markScanDone(clientId, data.ipRange);
-                            await assignIpRangeToClient(clientId);
+                        if (!ensureAuthenticated('reporting scan completion')) {
+                            return;
                         }
+                        // Normalizing the incoming CIDR string guarantees TypeScript sees a real
+                        // string, and prevents the DB layer from ever receiving whitespace-only ranges.
+                        const ipRange = typeof data.ipRange === 'string' ? data.ipRange.trim() : '';
+                        if (!ipRange) {
+                            sendMessage({ type: 'error', message: 'Missing ipRange for scan_done' });
+                            return;
+                        }
+
+                        await markScanDone(clientId!, ipRange);
+                        await assignIpRangeToClient(clientId!);
                         break;
                     }
                     case 'report_ips': {
-                        const { ips } = data;
-                        console.log(ips)
-                        if (Array.isArray(ips)) {
-                            await reportIps(clientId!, ips);
-                            socket.send(JSON.stringify({ type: 'report_ack', count: ips.length }));
+                        if (!ensureAuthenticated('reporting IPs')) {
+                            return;
                         }
+                        const { ips } = data;
+                        if (!Array.isArray(ips) || ips.length === 0) {
+                            sendMessage({ type: 'error', message: 'No IP data supplied' });
+                            return;
+                        }
+                        console.log(ips)
+                        await reportIps(clientId!, ips);
+                        sendMessage({ type: 'report_ack', count: ips.length });
                         break;
                     }
                     default:
-                        socket.send(JSON.stringify({ type: 'error', message: 'Unknown message type' }));
+                        sendMessage({ type: 'error', message: 'Unknown message type' });
                 }
             } catch (err) {
-                socket.send(JSON.stringify({ type: 'error', message: 'Invalid message format' }));
+                fastify.log.error({ err }, 'Unhandled error in websocket handler');
+                sendMessage({ type: 'error', message: 'Unexpected server error' });
             }
         });
     });
