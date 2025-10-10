@@ -9,7 +9,7 @@
     "dev:db": "if command -v docker-compose >/dev/null 2>&1; then docker-compose up -d db; else docker compose up -d db; fi",
     "dev:db:wait": "node scripts/wait-for-db.mjs",
     "dev:server": "node --loader ts-node/esm src/index.ts",
-    "dev": "npm run dev:db && npm run dev:db:wait && concurrently --raw -k --names server,controller --handle-input --default-input-target controller \"npm run dev:server\" \"npm run controller\"",
+    "dev": "npm run dev:db && npm run dev:db:wait && node scripts/dev-runner.mjs",
     "stop:db": "if command -v docker-compose >/dev/null 2>&1; then docker-compose down; else docker compose down; fi",
     "controller": "node --loader ts-node/esm src/cli/controller.ts"
   },
