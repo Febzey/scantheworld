@@ -21,12 +21,13 @@ const migrationStatements = [
         active TINYINT(1) NOT NULL DEFAULT 0,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )`,
+  // Realign the clients table schema with the way the service actually stores scanner identities.
   `CREATE TABLE IF NOT EXISTS clients (
         id INT AUTO_INCREMENT PRIMARY KEY,
-        token_id INT NOT NULL,
+        name VARCHAR(255) NOT NULL,
+        token VARCHAR(255) NOT NULL UNIQUE,
         last_seen DATETIME,
-        ip_address VARCHAR(45),
-        FOREIGN KEY (token_id) REFERENCES tokens(id) ON DELETE CASCADE
+        ip_address VARCHAR(45)
     )`,
   `CREATE TABLE IF NOT EXISTS ip_addresses (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -115,11 +116,10 @@ export async function deactivateToken(token: string) {
 
 // Utility to create a client session for a token
 export async function createClientSession(token: string, ipAddress: string | null): Promise<number> {
-  const [rows]: any = await pool.query('SELECT id FROM tokens WHERE token = ?', [token]);
-  if (!Array.isArray(rows) || rows.length === 0) throw new Error('Token not found');
-  const tokenId = rows[0].id;
-  const [result]: any = await pool.query('INSERT INTO clients (token_id, last_seen, ip_address) VALUES (?, NOW(), ?)', [tokenId, ipAddress]);
-  return result.insertId;
+  // Delegate to getOrCreateClient so we only have a single code path writing to the clients table.
+  const tokenData = await getTokenData(token);
+  if (!tokenData || !tokenData.username) throw new Error('Token not found');
+  return getOrCreateClient(token, tokenData.username, ipAddress);
 }
 
 runMigrations().catch(err => {
@@ -138,7 +138,10 @@ export async function getTokenId(token: string): Promise<number | null> {
 export async function getOrCreateClient(token: string, name: string, ip: string | null): Promise<number> {
   const [rows]: any = await pool.query('SELECT id FROM clients WHERE token = ?', [token]);
   if (Array.isArray(rows) && rows.length > 0) {
-    return rows[0].id;
+    const clientId = rows[0].id;
+    // Refresh last_seen and inbound IP so dash views stay live when the agent reconnects.
+    await pool.query('UPDATE clients SET last_seen = NOW(), ip_address = ? WHERE id = ?', [ip, clientId]);
+    return clientId;
   } else {
     const clientName = name || 'Unnamed';
     const [result]: any = await pool.query('INSERT INTO clients (name, token, last_seen, ip_address) VALUES (?, ?, NOW(), ?)', [clientName, token, ip]);
@@ -181,4 +184,3 @@ export async function reportIps(clientId: number, ips: any[]) {
     await pool.query('INSERT INTO ip_reports (client_id, ip_id, report_time, data) VALUES (?, ?, NOW(), ?)', [clientId, ipId, JSON.stringify(ip)]);
   }
 }
-
