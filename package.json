@@ -5,22 +5,32 @@
   "type": "module",
   "scripts": {
     "start": "npx tsc && node build/index.js",
-    "build": "tsc"
+    "build": "tsc",
+    "dev:db": "if command -v docker-compose >/dev/null 2>&1; then docker-compose up -d db; else docker compose up -d db; fi",
+    "dev:db:wait": "node scripts/wait-for-db.mjs",
+    "dev:server": "node --loader ts-node/esm src/index.ts",
+    "dev": "npm run dev:db && npm run dev:db:wait && concurrently --raw -k --names server,controller --handle-input --default-input-target controller \"npm run dev:server\" \"npm run controller\"",
+    "stop:db": "if command -v docker-compose >/dev/null 2>&1; then docker-compose down; else docker compose down; fi",
+    "controller": "node --loader ts-node/esm src/cli/controller.ts"
   },
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^24.5.2",
     "@types/ws": "^8.18.1",
+    "concurrently": "^9.2.1",
+    "concurrently": "^9.0.1",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.2"
   },
   "dependencies": {
     "@fastify/cors": "^11.1.0",
     "@fastify/websocket": "^11.2.0",
+    "chalk": "^5.6.2",
     "dotenv": "^17.2.2",
     "fastify": "^5.6.0",
     "fastify-cors": "^6.1.0",
     "ip-cidr": "^4.0.2",
-    "mysql2": "^3.15.1"
+    "mysql2": "^3.15.1",
+    "yarn": "^1.22.22"
   }
 }

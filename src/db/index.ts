@@ -3,10 +3,11 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 const pool = mysql.createPool({
-  host: process.env.DB_HOST || 'localhost',
+  host: process.env.DB_HOST || '127.0.0.1',
   user: process.env.DB_USER || 'interlake',
   password: process.env.DB_PASS || 'interlake1',
   database: process.env.DB_NAME || 'scantheworld',
+  port: Number(process.env.DB_PORT || 3306),
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0,
@@ -188,6 +189,7 @@ export async function reportIps(clientId: number, ips: any[]) {
     if (!address) {
       continue;
     }
+
     const hostname =
       typeof ip.hostname === 'string' && ip.hostname.trim().length > 0 ? ip.hostname.trim() : null;
     const os =
@@ -222,6 +224,7 @@ export async function reportIps(clientId: number, ips: any[]) {
         return { port, protocol, status, service };
       })
       .filter(Boolean);
+
     const [ipRows]: any = await pool.query('SELECT id FROM ip_addresses WHERE address = ?', [address]);
     let ipId = Array.isArray(ipRows) && ipRows.length > 0 ? ipRows[0].id : null;
     if (!ipId) {
@@ -236,6 +239,7 @@ export async function reportIps(clientId: number, ips: any[]) {
         [hostname, openPorts, os, ipId]
       );
     }
+
     if (portDetails.length > 0) {
       await pool.query('DELETE FROM ports WHERE ip_id = ?', [ipId]);
       for (const portInfo of portDetails) {
@@ -245,6 +249,7 @@ export async function reportIps(clientId: number, ips: any[]) {
         );
       }
     }
+
     await pool.query('INSERT INTO ip_reports (client_id, ip_id, report_time, data) VALUES (?, ?, NOW(), ?)', [
       clientId,
       ipId,
