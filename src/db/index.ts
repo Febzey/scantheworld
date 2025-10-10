@@ -157,7 +157,16 @@ export async function assignIpRange(clientId: number): Promise<{ cidr: string | 
     return { cidr: ranges[0].cidr };
   }
   // Assign new available range
-  const [available]: any = await pool.query('SELECT * FROM ip_ranges WHERE assigned_to IS NULL AND completed_at IS NULL LIMIT 1');
+  const [available]: any = await pool.query(`
+    SELECT * FROM ip_ranges
+    WHERE completed_at IS NULL
+      AND (
+        assigned_to IS NULL
+        OR assigned_at < DATE_SUB(NOW(), INTERVAL 2 WEEK)
+      )
+    ORDER BY id ASC
+    LIMIT 1
+  `);
   if (Array.isArray(available) && available.length > 0) {
     const { id, cidr } = available[0];
     await pool.query('UPDATE ip_ranges SET assigned_to = ?, assigned_at = NOW() WHERE id = ?', [clientId, id]);
@@ -175,12 +184,71 @@ export async function markScanDone(clientId: number, ipRange: string) {
 // Helper: Report IPs
 export async function reportIps(clientId: number, ips: any[]) {
   for (const ip of ips) {
-    const [ipRows]: any = await pool.query('SELECT id FROM ip_addresses WHERE address = ?', [ip.address]);
+    const address = typeof ip.address === 'string' ? ip.address.trim() : '';
+    if (!address) {
+      continue;
+    }
+    const hostname =
+      typeof ip.hostname === 'string' && ip.hostname.trim().length > 0 ? ip.hostname.trim() : null;
+    const os =
+      typeof ip.os === 'string' && ip.os.trim().length > 0 ? ip.os.trim() : null;
+    const openPortsArray = Array.isArray(ip.openPorts) ? ip.openPorts : [];
+    const openPorts = openPortsArray.length > 0 ? openPortsArray.join(',') : null;
+    const rawPortDetails =
+      ip?.details && Array.isArray(ip.details.ports) ? ip.details.ports : [];
+    const portDetails = rawPortDetails
+      .map((raw: any) => {
+        const port =
+          typeof raw.port === 'number'
+            ? raw.port
+            : Number.isFinite(Number(raw.port))
+              ? Number(raw.port)
+              : null;
+        if (port === null) {
+          return null;
+        }
+        const protocol =
+          typeof raw.proto === 'string'
+            ? raw.proto
+            : typeof raw.protocol === 'string'
+              ? raw.protocol
+              : 'tcp';
+        const status =
+          typeof raw.status === 'string' ? raw.status : 'unknown';
+        const service =
+          typeof raw.service === 'string' && raw.service.trim().length > 0
+            ? raw.service.trim()
+            : null;
+        return { port, protocol, status, service };
+      })
+      .filter(Boolean);
+    const [ipRows]: any = await pool.query('SELECT id FROM ip_addresses WHERE address = ?', [address]);
     let ipId = Array.isArray(ipRows) && ipRows.length > 0 ? ipRows[0].id : null;
     if (!ipId) {
-      const [result]: any = await pool.query('INSERT INTO ip_addresses (address, hostname, os, last_seen) VALUES (?, ?, ?, NOW())', [ip.address, ip.hostname || null, ip.os || null]);
+      const [result]: any = await pool.query(
+        'INSERT INTO ip_addresses (address, hostname, open_ports, os, last_seen) VALUES (?, ?, ?, ?, NOW())',
+        [address, hostname, openPorts, os]
+      );
       ipId = result.insertId;
+    } else {
+      await pool.query(
+        'UPDATE ip_addresses SET hostname = COALESCE(?, hostname), open_ports = ?, os = COALESCE(?, os), last_seen = NOW() WHERE id = ?',
+        [hostname, openPorts, os, ipId]
+      );
     }
-    await pool.query('INSERT INTO ip_reports (client_id, ip_id, report_time, data) VALUES (?, ?, NOW(), ?)', [clientId, ipId, JSON.stringify(ip)]);
+    if (portDetails.length > 0) {
+      await pool.query('DELETE FROM ports WHERE ip_id = ?', [ipId]);
+      for (const portInfo of portDetails) {
+        await pool.query(
+          'INSERT INTO ports (ip_id, port, protocol, service, status) VALUES (?, ?, ?, ?, ?)',
+          [ipId, portInfo.port, portInfo.protocol, portInfo.service, portInfo.status]
+        );
+      }
+    }
+    await pool.query('INSERT INTO ip_reports (client_id, ip_id, report_time, data) VALUES (?, ?, NOW(), ?)', [
+      clientId,
+      ipId,
+      JSON.stringify(ip),
+    ]);
   }
 }
