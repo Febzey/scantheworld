@@ -1,5 +1,6 @@
 import mysql from 'mysql2/promise';
 import dotenv from 'dotenv';
+import { queryMinecraftServer, type MinecraftStatusSnapshot } from '../utils/minecraft.js';
 dotenv.config();
 
 const pool = mysql.createPool({
@@ -75,6 +76,25 @@ const migrationStatements = [
    INDEX idx_completed_at (completed_at),
    CONSTRAINT fk_ipranges_client FOREIGN KEY (assigned_to) REFERENCES clients(id) ON DELETE SET NULL
  )`,
+  `CREATE TABLE IF NOT EXISTS minecraft_servers (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    ip_id INT NOT NULL,
+    address VARCHAR(255) NOT NULL,
+    port INT NOT NULL DEFAULT 25565,
+    version_name VARCHAR(255),
+    version_protocol INT,
+    motd TEXT,
+    players_online INT,
+    players_max INT,
+    latency_ms INT,
+    favicon TEXT,
+    status_json TEXT,
+    last_checked DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_online_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uniq_minecraft_ip_port (ip_id, port),
+    INDEX idx_minecraft_last_checked (last_checked),
+    CONSTRAINT fk_minecraft_servers_ip FOREIGN KEY (ip_id) REFERENCES ip_addresses(id) ON DELETE CASCADE
+  )`,
 
 ];
 
@@ -91,6 +111,85 @@ async function runMigrations() {
   } finally {
     conn.release();
   }
+}
+
+const rawCooldown = Number(process.env.MC_CHECK_COOLDOWN_MINUTES);
+const MC_CHECK_COOLDOWN_MINUTES =
+  Number.isFinite(rawCooldown) && rawCooldown > 0 ? rawCooldown : 10;
+const minecraftProbeCache = new Map<string, number>();
+
+type MinecraftServerRow = {
+  id: number;
+  last_checked: string | Date | null;
+};
+
+export async function shouldCheckMinecraftServer(ipId: number, port: number): Promise<boolean> {
+  const [rows]: any = await pool.query(
+    'SELECT id, last_checked FROM minecraft_servers WHERE ip_id = ? AND port = ? LIMIT 1',
+    [ipId, port],
+  );
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return true;
+  }
+  const [row] = rows as MinecraftServerRow[];
+  if (!row?.last_checked) {
+    return true;
+  }
+  const lastChecked = new Date(row.last_checked);
+  if (Number.isNaN(lastChecked.getTime())) {
+    return true;
+  }
+  const ageMs = Date.now() - lastChecked.getTime();
+  const cooldownMs = MC_CHECK_COOLDOWN_MINUTES * 60 * 1000;
+  return ageMs >= cooldownMs;
+}
+
+export async function recordMinecraftServer(
+  ipId: number,
+  address: string,
+  port: number,
+  snapshot: MinecraftStatusSnapshot,
+): Promise<void> {
+  const {
+    motd,
+    versionName,
+    versionProtocol,
+    playersOnline,
+    playersMax,
+    latencyMs,
+    favicon,
+    raw,
+  } = snapshot;
+
+  await pool.query(
+    `INSERT INTO minecraft_servers
+      (ip_id, address, port, version_name, version_protocol, motd, players_online, players_max, latency_ms, status_json, last_checked, last_online_at, favicon)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), ?)
+     ON DUPLICATE KEY UPDATE
+       version_name = VALUES(version_name),
+       version_protocol = VALUES(version_protocol),
+       motd = VALUES(motd),
+       players_online = VALUES(players_online),
+       players_max = VALUES(players_max),
+       latency_ms = VALUES(latency_ms),
+       status_json = VALUES(status_json),
+       last_checked = NOW(),
+       last_online_at = NOW(),
+       favicon = VALUES(favicon)`,
+    [
+      ipId,
+      address,
+      port,
+      versionName ?? null,
+      versionProtocol ?? null,
+      motd ?? null,
+      Number.isFinite(playersOnline) ? playersOnline : null,
+      Number.isFinite(playersMax) ? playersMax : null,
+      Number.isFinite(latencyMs) ? latencyMs : null,
+      raw ? JSON.stringify(raw) : null,
+      favicon ?? null,
+    ],
+  );
 }
 
 export async function createToken(username: string): Promise<string> {
@@ -307,5 +406,66 @@ export async function reportIps(clientId: number, ips: any[]) {
       ipId,
       JSON.stringify(ip),
     ]);
+
+    const normalizedOpenPorts = openPortsArray
+      .map((raw: any) => {
+        if (typeof raw === 'number') {
+          return raw;
+        }
+        if (typeof raw === 'string' && raw.trim().length > 0) {
+          const parsed = Number.parseInt(raw.trim(), 10);
+          if (Number.isInteger(parsed)) {
+            return parsed;
+          }
+        }
+        return null;
+      })
+      .filter((port): port is number => Number.isInteger(port) && port > 0 && port <= 65535);
+
+    const minecraftPortCandidates = new Set<number>();
+    for (const port of normalizedOpenPorts) {
+      if (port === 25565) {
+        minecraftPortCandidates.add(port);
+      }
+    }
+    for (const detail of portDetails) {
+      if (detail.port === 25565) {
+        minecraftPortCandidates.add(detail.port);
+      }
+    }
+    if (typeof ip.minecraftPort === 'number' && ip.minecraftPort > 0 && ip.minecraftPort <= 65535) {
+      const normalized = Math.floor(ip.minecraftPort);
+      if (normalized === 25565) {
+        minecraftPortCandidates.add(normalized);
+      }
+    }
+    if (minecraftPortCandidates.size === 0) {
+      minecraftPortCandidates.add(25565);
+    }
+
+    for (const portCandidate of minecraftPortCandidates) {
+      try {
+        const shouldProbe = await shouldCheckMinecraftServer(ipId, portCandidate);
+        if (!shouldProbe) {
+          continue;
+        }
+        const cacheKey = `${address}:${portCandidate}`;
+        const lastProbeTs = minecraftProbeCache.get(cacheKey);
+        const cooldownMs = MC_CHECK_COOLDOWN_MINUTES * 60 * 1000;
+        if (lastProbeTs && Date.now() - lastProbeTs < cooldownMs) {
+          continue;
+        }
+        minecraftProbeCache.set(cacheKey, Date.now());
+        const status = await queryMinecraftServer(address, portCandidate);
+        if (status) {
+          await recordMinecraftServer(ipId, address, portCandidate, status);
+        }
+      } catch (error) {
+        console.debug(
+          `minecraft status probe failed for ${address}:${portCandidate}`,
+          error,
+        );
+      }
+    }
   }
 }

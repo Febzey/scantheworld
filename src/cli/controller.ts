@@ -1,5 +1,7 @@
 import chalk from 'chalk';
+import fs from 'node:fs/promises';
 import CIDR from 'ip-cidr';
+import path from 'node:path';
 import readline from 'node:readline';
 import pool, {
   activateToken,
@@ -60,6 +62,89 @@ function renderTable(headers: string[], rows: string[][] = []): void {
       .join('  ');
     console.log(line);
   }
+}
+
+type InsertCidrsResult = {
+  inserted: number;
+  duplicates: string[];
+  failures: Array<{ cidr: string; message: string }>;
+};
+
+function validateCidrsList(candidates: string[]): { valid: string[]; invalid: string[] } {
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  for (const candidate of candidates) {
+    if (!candidate) {
+      continue;
+    }
+    if (CIDR.isValidCIDR(candidate)) {
+      valid.push(candidate);
+    } else {
+      invalid.push(candidate);
+    }
+  }
+  return { valid, invalid };
+}
+
+async function insertCidrsIntoQueue(cidrs: string[]): Promise<InsertCidrsResult> {
+  const duplicates: string[] = [];
+  const failures: Array<{ cidr: string; message: string }> = [];
+  let inserted = 0;
+
+  for (const cidr of cidrs) {
+    try {
+      const [[existing]]: any = await pool.query(
+        'SELECT id FROM ip_ranges WHERE cidr = ? LIMIT 1',
+        [cidr],
+      );
+      if (existing && existing.id) {
+        duplicates.push(cidr);
+        continue;
+      }
+      await pool.query('INSERT INTO ip_ranges (cidr) VALUES (?)', [cidr]);
+      inserted += 1;
+    } catch (error: any) {
+      failures.push({ cidr, message: error?.message ?? String(error) });
+    }
+  }
+
+  return { inserted, duplicates, failures };
+}
+
+function chunkArray<T>(values: T[], chunkSize: number): T[][] {
+  if (chunkSize <= 0) {
+    return [values];
+  }
+  const result: T[][] = [];
+  for (let idx = 0; idx < values.length; idx += chunkSize) {
+    result.push(values.slice(idx, idx + chunkSize));
+  }
+  return result;
+}
+
+async function assignRangesToActiveClients(): Promise<number> {
+  const [clients]: any = await pool.query(
+    `SELECT c.id
+       FROM clients c
+       INNER JOIN tokens t ON t.token = c.token
+      WHERE t.active = 1
+      ORDER BY c.id ASC`,
+  );
+  if (!Array.isArray(clients) || clients.length === 0) {
+    return 0;
+  }
+  let assignments = 0;
+  for (const client of clients) {
+    const clientId = Number(client?.id);
+    if (!Number.isInteger(clientId)) {
+      continue;
+    }
+    const result = await assignIpRange(clientId);
+    if (result.cidr) {
+      assignments += 1;
+    }
+  }
+  return assignments;
 }
 
 function formatRelativeTime(value: unknown): string {
@@ -219,52 +304,214 @@ registerCommand({
     }
 
     const ranges = args.map((raw) => raw.trim()).filter(Boolean);
-    const validated: string[] = [];
-    const rejected: string[] = [];
+    const { valid, invalid } = validateCidrsList(ranges);
 
-    for (const candidate of ranges) {
-      if (!CIDR.isValidCIDR(candidate)) {
-        rejected.push(candidate);
-        continue;
-      }
-      validated.push(candidate);
-    }
-
-    if (validated.length === 0) {
+    if (valid.length === 0) {
       console.log(chalk.red('No valid CIDRs provided.'));
-      if (rejected.length) {
-        console.log(chalk.gray(`Rejected: ${rejected.join(', ')}`));
+      if (invalid.length) {
+        console.log(chalk.gray(`Rejected: ${invalid.join(', ')}`));
       }
       return;
     }
 
-    let inserted = 0;
-    for (const cidr of validated) {
-      try {
-        const [[existing]]: any = await pool.query(
-          'SELECT id FROM ip_ranges WHERE cidr = ? LIMIT 1',
-          [cidr],
-        );
-        if (existing && existing.id) {
+    if (invalid.length) {
+      console.log(chalk.yellow(`Rejected invalid CIDRs: ${invalid.join(', ')}`));
+    }
+
+    const { inserted, duplicates, failures } = await insertCidrsIntoQueue(valid);
+
+    if (inserted) {
+      console.log(
+        chalk.green(`Added ${inserted} range${inserted === 1 ? '' : 's'} to the queue.`),
+      );
+    } else {
+      console.log(chalk.yellow('No new ranges were queued.'));
+    }
+
+    if (duplicates.length) {
+      if (duplicates.length <= 5) {
+        for (const cidr of duplicates) {
           console.log(chalk.gray(`Already present: ${cidr}`));
-          continue;
         }
-        await pool.query('INSERT INTO ip_ranges (cidr) VALUES (?)', [cidr]);
-        inserted += 1;
-      } catch (error: any) {
+      } else {
         console.log(
-          chalk.yellow(
-            `Skipped ${cidr}: ${error?.message ?? error}`,
+          chalk.gray(
+            `Already present (${duplicates.length}): ${duplicates.slice(0, 5).join(', ')}${duplicates.length > 5 ? ' ...' : ''}`,
           ),
         );
       }
     }
 
-    if (inserted) {
-      console.log(chalk.green(`Added ${inserted} range${inserted === 1 ? '' : 's'} to the queue.`));
+    if (failures.length) {
+      for (const failure of failures) {
+        console.log(
+          chalk.yellow(`Skipped ${failure.cidr}: ${failure.message}`),
+        );
+      }
     }
-    if (rejected.length) {
-      console.log(chalk.yellow(`Rejected invalid CIDRs: ${rejected.join(', ')}`));
+  },
+});
+
+registerCommand({
+  name: 'auto',
+  description: 'Batch queue CIDRs from a file and trigger scanner assignments',
+  usage: 'auto [--file <path>] [--batch <size>]',
+  handler: async (args) => {
+    let cidrFile = 'masscan_cidrs.txt';
+    let batchSize = 50;
+    const ignoredArgs: string[] = [];
+
+    for (let idx = 0; idx < args.length; idx += 1) {
+      const token = args[idx];
+      if (token === '--file' || token === '-f') {
+        const next = args[idx + 1];
+        if (!next) {
+          console.log(chalk.red('Missing value for --file option.'));
+          return;
+        }
+        cidrFile = next;
+        idx += 1;
+      } else if (token === '--batch' || token === '-b') {
+        const next = args[idx + 1];
+        if (!next) {
+          console.log(chalk.red('Missing value for --batch option.'));
+          return;
+        }
+        const parsed = Number.parseInt(next, 10);
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          console.log(chalk.red('Batch size must be a positive integer.'));
+          return;
+        }
+        batchSize = Math.min(parsed, 500);
+        idx += 1;
+      } else {
+        ignoredArgs.push(token);
+      }
+    }
+
+    if (ignoredArgs.length) {
+      console.log(chalk.gray(`Ignoring option(s): ${ignoredArgs.join(', ')}`));
+    }
+
+    const resolvedPath = path.isAbsolute(cidrFile)
+      ? cidrFile
+      : path.resolve(process.cwd(), cidrFile);
+
+    let fileContents: string;
+    try {
+      fileContents = await fs.readFile(resolvedPath, 'utf8');
+    } catch (error: any) {
+      console.log(
+        chalk.red(
+          `Unable to read ${resolvedPath}: ${error?.message ?? error}`,
+        ),
+      );
+      return;
+    }
+
+    const rawCidrs = fileContents
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith('#'));
+
+    if (rawCidrs.length === 0) {
+      console.log(chalk.yellow('No CIDRs found in the source file.'));
+      return;
+    }
+
+    console.log(
+      chalk.cyan(
+        `Auto mode: processing ${rawCidrs.length} CIDR${rawCidrs.length === 1 ? '' : 's'} from ${resolvedPath}`,
+      ),
+    );
+
+    const batches = chunkArray(rawCidrs, batchSize);
+    let totalQueued = 0;
+    let totalDuplicates = 0;
+    let totalInvalid = 0;
+    const failures: Array<{ cidr: string; message: string }> = [];
+
+    for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+      const batch = batches[batchIndex];
+      const { valid, invalid } = validateCidrsList(batch);
+      totalInvalid += invalid.length;
+      if (invalid.length) {
+        console.log(
+          chalk.yellow(
+            `Batch ${batchIndex + 1}/${batches.length}: rejected ${invalid.length} invalid CIDR${invalid.length === 1 ? '' : 's'}`,
+          ),
+        );
+      }
+      if (valid.length === 0) {
+        continue;
+      }
+
+      const { inserted, duplicates, failures: batchFailures } = await insertCidrsIntoQueue(valid);
+      totalQueued += inserted;
+      totalDuplicates += duplicates.length;
+      failures.push(...batchFailures);
+
+      console.log(
+        chalk.green(
+          `Batch ${batchIndex + 1}/${batches.length}: queued ${inserted} new, ${duplicates.length} duplicate, ${batchFailures.length} failed`,
+        ),
+      );
+    }
+
+    if (totalQueued === 0) {
+      console.log(chalk.yellow('Auto mode did not queue any new ranges.'));
+    } else {
+      console.log(
+        chalk.green(
+          `Auto mode queued ${totalQueued} new CIDR range${totalQueued === 1 ? '' : 's'}.`,
+        ),
+      );
+    }
+
+    if (totalDuplicates) {
+      console.log(
+        chalk.gray(
+          `Skipped ${totalDuplicates} duplicate CIDR${totalDuplicates === 1 ? '' : 's'}.`,
+        ),
+      );
+    }
+
+    if (totalInvalid) {
+      console.log(
+        chalk.yellow(
+          `Ignored ${totalInvalid} invalid CIDR${totalInvalid === 1 ? '' : 's'}.`,
+        ),
+      );
+    }
+
+    if (failures.length) {
+      console.log(
+        chalk.red(
+          `Failed to queue ${failures.length} CIDR${failures.length === 1 ? '' : 's'}:`,
+        ),
+      );
+      const preview = failures.slice(0, 5);
+      for (const failure of preview) {
+        console.log(`  ${failure.cidr} → ${failure.message}`);
+      }
+      if (failures.length > preview.length) {
+        console.log(chalk.gray(`  ...and ${failures.length - preview.length} more.`));
+      }
+    }
+
+    if (totalQueued > 0) {
+      const assignments = await assignRangesToActiveClients();
+      if (assignments > 0) {
+        console.log(
+          chalk.cyan(
+            `Triggered assignments for ${assignments} active scanner${assignments === 1 ? '' : 's'}.`,
+          ),
+        );
+      } else {
+        console.log(chalk.gray('No active scanners to assign at this time.'));
+      }
+    } else {
+      console.log(chalk.gray('Skipping scanner assignment because nothing new was queued.'));
     }
   },
 });
@@ -373,6 +620,40 @@ registerCommand({
       row.completed_at ? chalk.green(formatRelativeTime(row.completed_at)) : chalk.gray('-'),
     ]);
     renderTable(['Range', 'CIDR', 'Client', 'Assigned', 'Completed'], tableRows);
+  },
+});
+
+registerCommand({
+  name: 'clear-pending',
+  description: 'Delete all queued ranges that have never been assigned',
+  usage: 'clear-pending [--force]',
+  handler: async (args) => {
+    const force = args.includes('--force');
+    const [[pending]]: any = await pool.query(
+      'SELECT COUNT(*) AS count FROM ip_ranges WHERE assigned_to IS NULL AND completed_at IS NULL',
+    );
+    const pendingCount = Number(pending?.count ?? 0);
+    if (pendingCount === 0) {
+      console.log(chalk.gray('No pending ranges to clear.'));
+      return;
+    }
+    if (!force) {
+      console.log(
+        chalk.yellow(
+          `This will remove ${pendingCount} pending range${pendingCount === 1 ? '' : 's'}. Re-run with --force to confirm.`,
+        ),
+      );
+      return;
+    }
+    const [result]: any = await pool.query(
+      'DELETE FROM ip_ranges WHERE assigned_to IS NULL AND completed_at IS NULL',
+    );
+    const removed = Number(result?.affectedRows ?? 0);
+    console.log(
+      chalk.green(
+        `Cleared ${removed} pending range${removed === 1 ? '' : 's'} from the queue.`,
+      ),
+    );
   },
 });
 

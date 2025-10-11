@@ -40,3 +40,20 @@ export interface IPReport extends RowDataPacket {
   report_time: Date;
   data: string;
 }
+
+export interface MinecraftServer extends RowDataPacket {
+  id: number;
+  ip_id: number;
+  address: string;
+  port: number;
+  version_name?: string;
+  version_protocol?: number;
+  motd?: string;
+  players_online?: number;
+  players_max?: number;
+  latency_ms?: number;
+  favicon?: string;
+  status_json?: string;
+  last_checked: Date;
+  last_online_at: Date;
+}
