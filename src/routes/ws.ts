@@ -104,7 +104,7 @@ export default async function wsRoutes(fastify: FastifyInstance) {
                     sendMessage({ type: 'error', error: 'Invalid message format' });
                     return;
                 }
-                console.log("Received data:", data);
+                fastify.log.debug({ data }, 'Websocket message received');
                 switch (data.type) {
                     case 'token_login': {
                         const token = typeof data.token === 'string' ? data.token.trim() : undefined;
