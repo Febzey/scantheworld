@@ -311,8 +311,9 @@ registerCommand({
     }
     const result = await assignIpRange(clientId);
     if (result.cidr) {
+      const extras = result.blocklist ? chalk.gray(` (blocklist: ${result.blocklist})`) : '';
       console.log(
-        `${chalk.green('Assigned range')} ${chalk.bold(result.cidr)} to client #${clientId}`,
+        `${chalk.green('Assigned range')} ${chalk.bold(result.cidr)} to client #${clientId}${extras}`,
       );
     } else {
       console.log(chalk.yellow(result.error ?? 'No range available.'));

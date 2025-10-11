@@ -21,7 +21,7 @@ export interface ScanTask extends RowDataPacket {
   id: number;
   client_id: number;
   ip_range: string;
-  blocklist: string;
+  blocklist?: string | null;
   assigned_at: Date;
   completed_at?: Date;
 }

@@ -150,40 +150,92 @@ export async function getOrCreateClient(token: string, name: string, ip: string 
   }
 }
 
-// Helper: Assign or resume IP range
-export async function assignIpRange(clientId: number): Promise<{ cidr: string | null, error?: string }> {
-  // Resume unfinished range
-  const [ranges]: any = await pool.query('SELECT * FROM ip_ranges WHERE assigned_to = ? AND completed_at IS NULL', [clientId]);
-  if (Array.isArray(ranges) && ranges.length > 0) {
-    return { cidr: ranges[0].cidr };
+async function ensureScanTaskActive(clientId: number, ipRange: string, blocklist: string | null): Promise<string | null> {
+  const [rows]: any = await pool.query(
+    'SELECT id, blocklist FROM scan_tasks WHERE client_id = ? AND ip_range = ? AND completed_at IS NULL LIMIT 1',
+    [clientId, ipRange],
+  );
+  if (Array.isArray(rows) && rows.length > 0) {
+    const activeTask = rows[0];
+    if (blocklist != null && activeTask.blocklist !== blocklist) {
+      await pool.query('UPDATE scan_tasks SET blocklist = ? WHERE id = ?', [blocklist, activeTask.id]);
+      return blocklist;
+    }
+    return activeTask.blocklist ?? null;
   }
+
+  await pool.query(
+    'INSERT INTO scan_tasks (client_id, ip_range, blocklist, assigned_at) VALUES (?, ?, ?, NOW())',
+    [clientId, ipRange, blocklist],
+  );
+  return blocklist;
+}
+
+async function closeActiveScanTask(clientId: number, ipRange: string): Promise<void> {
+  await pool.query(
+    'UPDATE scan_tasks SET completed_at = NOW() WHERE client_id = ? AND ip_range = ? AND completed_at IS NULL',
+    [clientId, ipRange],
+  );
+}
+
+// Helper: Assign or resume IP range
+export async function assignIpRange(clientId: number): Promise<{ cidr: string | null; blocklist?: string | null; error?: string }> {
+  await pool.query('UPDATE clients SET last_seen = NOW() WHERE id = ?', [clientId]);
+
+  // Resume unfinished range
+  const [ranges]: any = await pool.query(
+    'SELECT id, cidr FROM ip_ranges WHERE assigned_to = ? AND completed_at IS NULL ORDER BY assigned_at ASC, id ASC LIMIT 1',
+    [clientId],
+  );
+  if (Array.isArray(ranges) && ranges.length > 0) {
+    const { cidr } = ranges[0];
+    const blocklist = await ensureScanTaskActive(clientId, cidr, null);
+    return { cidr, blocklist };
+  }
+
   // Assign new available range
-  const [available]: any = await pool.query(`
-    SELECT * FROM ip_ranges
-    WHERE completed_at IS NULL
-      AND (
-        assigned_to IS NULL
-        OR assigned_at < DATE_SUB(NOW(), INTERVAL 2 WEEK)
-      )
-    ORDER BY id ASC
-    LIMIT 1
-  `);
-  if (Array.isArray(available) && available.length > 0) {
-    const { id, cidr } = available[0];
-    await pool.query('UPDATE ip_ranges SET assigned_to = ?, assigned_at = NOW() WHERE id = ?', [clientId, id]);
-    return { cidr };
-  } else {
+  const [updateResult]: any = await pool.query(
+    `UPDATE ip_ranges
+     SET assigned_to = ?, assigned_at = NOW()
+     WHERE completed_at IS NULL
+       AND (
+         assigned_to IS NULL
+         OR assigned_at < DATE_SUB(NOW(), INTERVAL 2 WEEK)
+       )
+     ORDER BY assigned_at IS NULL DESC, assigned_at ASC, id ASC
+     LIMIT 1`,
+    [clientId],
+  );
+
+  if (!updateResult || updateResult.affectedRows === 0) {
     return { cidr: null, error: 'No available ranges' };
   }
+
+  const [assignedRows]: any = await pool.query(
+    'SELECT id, cidr FROM ip_ranges WHERE assigned_to = ? AND completed_at IS NULL ORDER BY assigned_at DESC, id DESC LIMIT 1',
+    [clientId],
+  );
+
+  if (!Array.isArray(assignedRows) || assignedRows.length === 0) {
+    return { cidr: null, error: 'Failed to look up newly assigned range' };
+  }
+
+  const { cidr } = assignedRows[0];
+  const blocklist = await ensureScanTaskActive(clientId, cidr, null);
+  return { cidr, blocklist };
 }
 
 // Helper: Mark scan as done
 export async function markScanDone(clientId: number, ipRange: string) {
   await pool.query('UPDATE ip_ranges SET completed_at = NOW() WHERE cidr = ? AND assigned_to = ? AND completed_at IS NULL', [ipRange, clientId]);
+  await closeActiveScanTask(clientId, ipRange);
+  await pool.query('UPDATE clients SET last_seen = NOW() WHERE id = ?', [clientId]);
 }
 
 // Helper: Report IPs
 export async function reportIps(clientId: number, ips: any[]) {
+  await pool.query('UPDATE clients SET last_seen = NOW() WHERE id = ?', [clientId]);
+
   for (const ip of ips) {
     const address = typeof ip.address === 'string' ? ip.address.trim() : '';
     if (!address) {

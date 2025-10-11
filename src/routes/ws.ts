@@ -16,6 +16,7 @@ type IncomingMessage =
     | { type: 'token_login'; token?: string }
     | { type: 'scan_done'; ipRange?: string }
     | { type: 'report_ips'; ips?: ReportedIp[] }
+    | { type: 'request_assignment' }
     | { type: string; [key: string]: unknown };
 
 /**
@@ -46,13 +47,17 @@ export default async function wsRoutes(fastify: FastifyInstance) {
             try {
                 const result = await assignIpRange(clientId);
                 if (result.cidr) {
-                    sendMessage({ type: 'scan_assignment', ipRange: result.cidr, blocklist: '' });
+                    sendMessage({
+                        type: 'scan_assignment',
+                        ipRange: result.cidr,
+                        blocklist: result.blocklist ?? '',
+                    });
                 } else {
                     sendMessage({ type: 'scan_assignment', error: result.error || 'No available ranges' });
                 }
             } catch (error) {
                 fastify.log.error({ err: error, clientId }, 'Failed to assign IP range');
-                sendMessage({ type: 'error', message: 'Failed to assign IP range' });
+                sendMessage({ type: 'error', error: 'Failed to assign IP range' });
             }
         }
 
@@ -71,7 +76,7 @@ export default async function wsRoutes(fastify: FastifyInstance) {
         // giving consistent "you need to auth first" semantics while staying DRY.
         const ensureAuthenticated = (action: string): boolean => {
             if (!authed || !clientId) {
-                sendMessage({ type: 'error', message: `Authentication required before ${action}` });
+                sendMessage({ type: 'error', error: `Authentication required before ${action}` });
                 return false;
             }
             return true;
@@ -96,7 +101,7 @@ export default async function wsRoutes(fastify: FastifyInstance) {
             try {
                 const data = parseMessage(message);
                 if (!data) {
-                    sendMessage({ type: 'error', message: 'Invalid message format' });
+                    sendMessage({ type: 'error', error: 'Invalid message format' });
                     return;
                 }
                 console.log("Received data:", data);
@@ -147,7 +152,7 @@ export default async function wsRoutes(fastify: FastifyInstance) {
                         // string, and prevents the DB layer from ever receiving whitespace-only ranges.
                         const ipRange = typeof data.ipRange === 'string' ? data.ipRange.trim() : '';
                         if (!ipRange) {
-                            sendMessage({ type: 'error', message: 'Missing ipRange for scan_done' });
+                            sendMessage({ type: 'error', error: 'Missing ipRange for scan_done' });
                             return;
                         }
 
@@ -161,7 +166,7 @@ export default async function wsRoutes(fastify: FastifyInstance) {
                         }
                         const { ips } = data;
                         if (!Array.isArray(ips) || ips.length === 0) {
-                            sendMessage({ type: 'error', message: 'No IP data supplied' });
+                            sendMessage({ type: 'error', error: 'No IP data supplied' });
                             return;
                         }
                         console.log(ips)
@@ -169,12 +174,19 @@ export default async function wsRoutes(fastify: FastifyInstance) {
                         sendMessage({ type: 'report_ack', count: ips.length });
                         break;
                     }
+                    case 'request_assignment': {
+                        if (!ensureAuthenticated('requesting assignment')) {
+                            return;
+                        }
+                        await assignIpRangeToClient(clientId!);
+                        break;
+                    }
                     default:
-                        sendMessage({ type: 'error', message: 'Unknown message type' });
+                        sendMessage({ type: 'error', error: 'Unknown message type' });
                 }
             } catch (err) {
                 fastify.log.error({ err }, 'Unhandled error in websocket handler');
-                sendMessage({ type: 'error', message: 'Unexpected server error' });
+                sendMessage({ type: 'error', error: 'Unexpected server error' });
             }
         });
     });
